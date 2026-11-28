@@ -1,0 +1,4 @@
+# O benchmark.py foi desenvolvido utilizando a biblioteca padrão do Python 3 (urllib, concurrent.futures, json, statistics, time).
+# As bibliotecas abaixo são opcionais para extensões futuras ou scripts analíticos complementares.
+requests>=2.31.0
+psycopg2-binary>=2.9.9

@@ -1,0 +1,15 @@
+FROM python:3.11-alpine
+
+WORKDIR /app
+
+RUN mkdir -p /app/output /app/scripts
+
+COPY scripts/requirements.txt /app/scripts/
+RUN pip install --no-cache-dir -r /app/scripts/requirements.txt || true
+
+COPY scripts/benchmark.py /app/scripts/
+
+ENV PYTHONUNBUFFERED=1
+ENV OUTPUT_DIR=/app/output
+
+CMD ["python", "/app/scripts/benchmark.py"]
