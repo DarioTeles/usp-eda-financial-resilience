@@ -21,37 +21,79 @@ Este repositório contém a implementação completa do protótipo laboratorial 
 
 ## 2. Topologia de Microsserviços e Contêineres
 
-```
-                                      +------------------------------------+
-                                      |          origination-db            |
-                                      |        (PostgreSQL 5432)           |
-                                      +-----------------+------------------+
-                                                        |
-                                                        v
-+-----------------------+              +----------------+------------------+
-|      Cliente HTTP     | -----------> |        origination-service        | (Porta 8081)
-|  (Script Benchmark)   | <----------- |     (Orquestrador da Saga)        |
-+-----------------------+              +--------+------------------+-------+
-                                                |                  ^
-                      (transfer-started)        |                  | (credit-failed /
-                                                v                  |  transfer-credited)
-                                       +--------+------------------+-------+
-                                       |            Apache Kafka           | (Porta 9092)
-                                       |             (KRaft)               |
-                                       +--------+------------------+-------+
-                                                |                  ^
-                     (transfer-debited)         |                  | (transfer-debited)
-                                                v                  |
-   +------------------------------------+       |        +---------+--------------------------+
-   |             debit-db               |       |        |                 credit-db          |
-   |        (PostgreSQL 5433)           |       |        |             (PostgreSQL 5434)      |
-   +-----------------+------------------+       |        +-----------------+------------------+
-                     |                          |                          |
-                     v                          v                          v
-   +-----------------+------------------+                +-----------------+------------------+
-   |          debit-service             |                |          credit-service            | (Porta 8083)
-   |    (Débitos e Compensações)        | <------------- |     (Crédito & Motor de Caos)      |
-   +------------------------------------+ (compensate)   +------------------------------------+
+```mermaid
+flowchart TD
+    %% ------------------------------------------------------------------------
+    %% CAMADA 1 (TOPO): ENTRADA DO CLIENTE
+    %% ------------------------------------------------------------------------
+    Client["Cliente HTTP<br/>(Script de Benchmark / Auditoria)"]
+
+    %% ------------------------------------------------------------------------
+    %% CAMADA 2: ORQUESTRADOR DA SAGA (ORIGINATION)
+    %% ------------------------------------------------------------------------
+    subgraph LayerOrigination["1. Camada de Originação & Orquestração da Saga"]
+        OriginationService["origination-service<br/>(Porta :8081)"]
+        OriginationDB[("origination-db<br/>(PostgreSQL :5432)")]
+        OriginationService <--> OriginationDB
+    end
+
+    %% ------------------------------------------------------------------------
+    %% CAMADA 3: MENSAGERIA APACHE KAFKA (BROKER KRAFT)
+    %% ------------------------------------------------------------------------
+    subgraph LayerKafka["2. Camada de Mensageria (Apache Kafka KRaft :9092)"]
+        direction LR
+        T_Started["transfer-started"]
+        T_Debited["transfer-debited"]
+        T_Credited["transfer-credited"]
+        T_CreditFailed["credit-failed"]
+        T_CompDebit["transfer-compensate-debit"]
+        T_Compensated["transfer-compensated"]
+    end
+
+    %% ------------------------------------------------------------------------
+    %% CAMADA 4 (BASE): PARTICIPANTES DA SAGA (DÉBITO E CRÉDITO)
+    %% ------------------------------------------------------------------------
+    subgraph LayerParticipants["3. Camada de Participantes Transacionais da Saga"]
+        direction LR
+
+        subgraph SvcDebit["Serviço de Débito"]
+            DebitService["debit-service<br/>(Porta :8082)"]
+            DebitDB[("debit-db<br/>(PostgreSQL :5433)")]
+            DebitService <--> DebitDB
+        end
+
+        subgraph SvcCredit["Serviço de Crédito"]
+            CreditService["credit-service<br/>(Porta :8083)"]
+            CreditDB[("credit-db<br/>(PostgreSQL :5434)")]
+            CreditService <--> CreditDB
+        end
+    end
+
+    %% ========================================================================
+    %% RELACIONAMENTOS E FLUXOS DE EVENTOS (CONFORME CÓDIGO-FONTE)
+    %% ========================================================================
+
+    %% Passo 1: Disparo da Saga
+    Client -->|"1. POST /transfers"| OriginationService
+    OriginationService -.->|"2. Outbox: TransferStartedEvent"| T_Started
+    T_Started -->|"3. Consome evento"| DebitService
+
+    %% Passo 2: Débito executado
+    DebitService -.->|"4. Outbox: AccountDebitedEvent"| T_Debited
+    T_Debited -->|"5a. Atualiza Saga -> DEBITED"| OriginationService
+    T_Debited -->|"5b. Consome evento"| CreditService
+
+    %% Passo 3: Fluxo de Sucesso (Crédito executado)
+    CreditService -.->|"6. Outbox: AccountCreditedEvent"| T_Credited
+    T_Credited -->|"7. Finaliza Saga -> COMPLETED"| OriginationService
+
+    %% Passo 4: Fluxo de Falha / Caos (DLT + Compensação Semântica)
+    CreditService -.->|"6-falha. Outbox (DLT): CreditFailedEvent"| T_CreditFailed
+    T_CreditFailed -->|"7-falha. Atualiza Saga -> COMPENSATING"| OriginationService
+    OriginationService -.->|"8. Outbox: CompensateDebitCommand"| T_CompDebit
+    T_CompDebit -->|"9. Estorna débito"| DebitService
+    DebitService -.->|"10. Outbox: DebitCompensatedEvent"| T_Compensated
+    T_Compensated -->|"11. Finaliza Saga -> FAILED (saldo restaurado)"| OriginationService
 ```
 
 ### Contêineres Orquestrados (`docker-compose.yml`)
@@ -116,11 +158,11 @@ Todos os serviços deverão exibir o status `Up (healthy)`:
 
 ## 5. Execução do Benchmark e Auditoria Financeira
 
-O framework de benchmark executa as 4 fases de experimentação descritas na especificação da Fase 04:
-1. **Fase 1 (Setup)**: Registra saldos iniciais (Origem: R$ 10.000,00, Destino: R$ 0,00) e fixa a Invariante Inicial (R$ 10.000,00).
-2. **Fase 2 (Baseline)**: Dispara 50 transferências simultâneas sem falhas, calculando RPS e latências (p50, p90, p99).
-3. **Fase 3 (Caos & Saga)**: Ativa o motor de caos no `credit-service`, dispara 50 transferências sob falha forçada, aciona retentativas no Kafka, DLT e estorno compensatório, medindo o MTTR.
-4. **Fase 4 (Auditoria)**: Verifica nos bancos se `Saldo Origem + Saldo Destino == R$ 10.000,00` com tolerância zero para divergências.
+O framework de benchmark executa 4 etapas de experimentação para validação dos resultados preliminares:
+1. **Etapa 1 (Setup)**: Registra saldos iniciais (Origem: R$ 10.000,00, Destino: R$ 0,00) e fixa a Invariante Inicial (R$ 10.000,00).
+2. **Etapa 2 (Baseline)**: Dispara 50 transferências simultâneas sem falhas, calculando RPS e latências (p50, p90, p99).
+3. **Etapa 3 (Caos & Saga)**: Ativa o motor de caos no `credit-service`, dispara 50 transferências sob falha forçada, aciona retentativas no Kafka, DLT e estorno compensatório, medindo o MTTR.
+4. **Etapa 4 (Auditoria)**: Verifica nos bancos se `Saldo Origem + Saldo Destino == R$ 10.000,00` com tolerância zero para divergências.
 
 ### Opção A: Executar via Docker Compose (Sem necessidade de Python no host)
 ```bash
@@ -134,16 +176,16 @@ python scripts/benchmark.py
 
 ---
 
-## 6. Artefatos de Saída Gerados para a Fase 04
+## 6. Artefatos de Saída dos Resultados Preliminares
 
 Após a execução do benchmark, os seguintes arquivos são gerados em `./scripts/output/`:
 
-1. [`raw_metrics.json`](file:///D:/event-driven-financial-resilience-tcc/scripts/output/raw_metrics.json):
+1. [`raw_metrics.json`](file:///D:/lab/usp-eda-financial-resilience/scripts/output/raw_metrics.json):
    - Dados brutos completos de todas as 100 requisições, latências individuais em ms, timestamps e auditoria.
-2. [`fase04_resultados_preliminares.csv`](file:///D:/event-driven-financial-resilience-tcc/scripts/output/fase04_resultados_preliminares.csv):
+2. [`fase04_resultados_preliminares.csv`](file:///D:/lab/usp-eda-financial-resilience/scripts/output/fase04_resultados_preliminares.csv):
    - Tabela em formato delimitado por ponto e vírgula pronta para importação no Excel / Word.
-3. [`tabela_comparativa.md`](file:///D:/event-driven-financial-resilience-tcc/scripts/output/tabela_comparativa.md):
-   - Tabela comparativa formatada em Markdown pronta para inclusão direta no relatório da **Fase 04 (Resultados Preliminares)**.
+3. [`tabela_comparativa.md`](file:///D:/lab/usp-eda-financial-resilience/scripts/output/tabela_comparativa.md):
+   - Tabela comparativa formatada em Markdown pronta para inclusão direta no relatório de resultados preliminares.
 
 ---
 
